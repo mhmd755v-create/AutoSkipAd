@@ -1,0 +1,330 @@
+AutoSkip - كل ملفات المشروع في ملف واحد
+أنشئ كل ملف في GitHub بنفس المسار المكتوب فوقه وانسخ المحتوى تحته (بين خطوط ====)
+
+==================================================
+FILE: settings.gradle.kts
+==================================================
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "AutoSkip"
+include(":app")
+
+==================================================
+FILE: build.gradle.kts
+==================================================
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+
+==================================================
+FILE: gradle.properties
+==================================================
+org.gradle.jvmargs=-Xmx2g
+android.nonTransitiveRClass=true
+
+==================================================
+FILE: .gitignore
+==================================================
+build/
+.gradle/
+*.iml
+local.properties
+
+==================================================
+FILE: app/build.gradle.kts
+==================================================
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.autoskip.app"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.autoskip.app"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+==================================================
+FILE: app/src/main/AndroidManifest.xml
+==================================================
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:label="AutoSkip"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".SkipService"
+            android:exported="true"
+            android:label="AutoSkip"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+    </application>
+</manifest>
+
+==================================================
+FILE: app/src/main/res/xml/accessibility_config.xml
+==================================================
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true"
+    android:notificationTimeout="150"
+    android:description="@string/service_desc" />
+
+==================================================
+FILE: app/src/main/res/values/strings.xml
+==================================================
+<resources>
+    <string name="service_desc">يضغط زر تخطي الإعلان تلقائياً عند ظهوره ويتجاهل الأزرار المزيفة. لا يقرأ ولا يرسل أي بيانات.</string>
+</resources>
+
+==================================================
+FILE: app/src/main/java/com/autoskip/app/SkipService.kt
+==================================================
+package com.autoskip.app
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+
+class SkipService : AccessibilityService() {
+
+    private enum class Verdict { REAL, PENDING, FAKE }
+    private class Cand(val node: AccessibilityNodeInfo, val verdict: Verdict, val key: String)
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val fakeUntil = HashMap<String, Long>()   // مفاتيح الأزرار المزيفة المحظورة مؤقتاً
+    private val fails = HashMap<String, Int>()
+    private val seenFake = HashSet<String>()
+    private var lastScan = 0L
+    private var lastKey = ""
+    private var lastAt = 0L
+
+    private val skipWords = listOf(
+        "skip", "skip ad", "skip ads", "skip video",
+        "تخطي", "تخطي الاعلان", "تخطي الاعلانات",
+        "pular", "saltar", "passer", "ignorer", "überspringen", "atla", "пропустить"
+    )
+    private val fakeRe = Regex("install|download|open|learn more|shop|buy|تثبيت|تحميل|افتح|ثبت|اشتر")
+
+    private fun normalize(s: String): String =
+        s.lowercase()
+            .replace(Regex("[\\u064B-\\u0652]"), "")
+            .replace('إ', 'ا').replace('أ', 'ا').replace('آ', 'ا')
+            .replace(Regex("[^\\p{L}\\s]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+
+    private fun judge(n: AccessibilityNodeInfo, screen: Rect, now: Long): Cand? {
+        val raw = (n.text ?: n.contentDescription)?.toString()?.trim().orEmpty()
+        val id = n.viewIdResourceName.orEmpty()
+        val norm = normalize(raw)
+        val short = norm.length in 1..30
+        val byText = short && norm in skipWords
+        val countdown = short && raw.any { it.isDigit() } && skipWords.any { norm.startsWith(it) }
+        val byId = id.contains("skip_ad", true) || id.contains("skip_button", true) || id.contains("skipad", true)
+        if (!byText && !countdown && !byId) return null
+
+        val r = Rect(); n.getBoundsInScreen(r)
+        val d = resources.displayMetrics.density
+        val key = "${n.packageName}|$norm|${(r.width() / d).toInt()}x${(r.height() / d).toInt()}"
+        val vis = Rect(r)
+        val onScreen = vis.intersect(screen) && vis.width() * vis.height() >= r.width() * r.height() / 2
+
+        val v = when {
+            (fakeUntil[key] ?: 0L) > now -> Verdict.FAKE                       // سبق وفشل الضغط عليه
+            byId && !byText && !countdown && norm.isNotEmpty() && fakeRe.containsMatchIn(norm) -> Verdict.FAKE
+            r.width() / d < 24 || r.height() / d < 14 -> Verdict.FAKE          // صغير جداً = فخ مخفي
+            r.width().toLong() * r.height() > screen.width().toLong() * screen.height() / 4 -> Verdict.FAKE // طبقة شفافة كبيرة
+            !onScreen -> Verdict.FAKE                                         // خارج الشاشة
+            countdown || !n.isVisibleToUser || !n.isEnabled -> Verdict.PENDING // لسه العدّاد شغال أو غير فعال
+            else -> Verdict.REAL
+        }
+        if (v == Verdict.FAKE && seenFake.add(key)) bump("fake")
+        return Cand(n, v, key)
+    }
+
+    private fun collect(n: AccessibilityNodeInfo?, out: MutableList<Cand>, depth: Int, screen: Rect, now: Long) {
+        if (n == null || depth > 40 || out.size > 10) return
+        judge(n, screen, now)?.let { out.add(it) }
+        for (i in 0 until n.childCount) collect(n.getChild(i), out, depth + 1, screen, now)
+    }
+
+    private fun scanAll(now: Long): List<Cand> {
+        val dm = resources.displayMetrics
+        val screen = Rect(0, 0, dm.widthPixels, dm.heightPixels)
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try { windows.forEach { w -> w.root?.let { roots.add(it) } } } catch (_: Exception) {}
+        rootInActiveWindow?.let { roots.add(it) }
+        val out = ArrayList<Cand>()
+        for (root in roots) {
+            if (root.packageName == packageName) continue
+            collect(root, out, 0, screen, now)
+        }
+        return out
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (!getSharedPreferences("s", 0).getBoolean("on", true)) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastScan < 250) return
+        lastScan = now
+        val real = scanAll(now).firstOrNull { it.verdict == Verdict.REAL } ?: return
+        if (real.key == lastKey && now - lastAt < 1500) return
+        lastKey = real.key; lastAt = now
+        click(real.node)
+        handler.postDelayed({ verify(real.key) }, 1000)
+    }
+
+    // بعد ثانية: إذا الزر لسه موجود بنفس الشكل = الضغط ما اشتغل = يعتبر مزيف
+    private fun verify(key: String) {
+        val now = SystemClock.uptimeMillis()
+        val still = scanAll(now).any { it.key == key && it.verdict == Verdict.REAL }
+        if (still) {
+            val f = (fails[key] ?: 0) + 1
+            fails[key] = f
+            if (f >= 2) { fakeUntil[key] = now + 5 * 60_000L; fails.remove(key); bump("fake") }
+        } else {
+            fails.remove(key); bump("skipped")
+        }
+    }
+
+    private fun click(n: AccessibilityNodeInfo) {
+        var c: AccessibilityNodeInfo? = n
+        var i = 0
+        while (c != null && i < 4) {
+            if (c.isClickable && c.isEnabled && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+            c = c.parent; i++
+        }
+        val r = Rect(); n.getBoundsInScreen(r)
+        val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+        dispatchGesture(
+            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build(),
+            null, null
+        )
+    }
+
+    private fun bump(name: String) {
+        val sp = getSharedPreferences("s", 0)
+        sp.edit().putInt(name, sp.getInt(name, 0) + 1).apply()
+    }
+
+    override fun onInterrupt() {}
+}
+
+==================================================
+FILE: app/src/main/java/com/autoskip/app/MainActivity.kt
+==================================================
+package com.autoskip.app
+
+import android.app.Activity
+import android.content.Intent
+import android.os.Bundle
+import android.provider.Settings
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+
+class MainActivity : Activity() {
+    private lateinit var status: TextView
+    private lateinit var stats: TextView
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val sp = getSharedPreferences("s", 0)
+        val d = resources.displayMetrics.density
+        val pad = (24 * d).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad * 2, pad, pad)
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val title = TextView(this).apply { text = "AutoSkip – تخطي الإعلانات"; textSize = 22f }
+        status = TextView(this).apply { textSize = 16f; setPadding(0, pad / 2, 0, 0) }
+        stats = TextView(this).apply { textSize = 16f; setPadding(0, pad / 2, 0, pad / 2) }
+        val sw = Switch(this).apply {
+            text = "تفعيل التخطي التلقائي"
+            isChecked = sp.getBoolean("on", true)
+            setOnCheckedChangeListener { _, c -> sp.edit().putBoolean("on", c).apply() }
+        }
+        val btn = Button(this).apply {
+            text = "فتح إعدادات إمكانية الوصول"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        listOf(title, status, stats, sw, btn).forEach { root.addView(it) }
+        setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val sp = getSharedPreferences("s", 0)
+        val en = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        status.text = if (en.contains("$packageName/")) "الحالة: شغال ✅" else "الحالة: مو مفعّل ❌ — فعّل AutoSkip من إمكانية الوصول"
+        stats.text = "تم تخطي: ${sp.getInt("skipped", 0)}   |   أزرار مزيفة تم تجاهلها: ${sp.getInt("fake", 0)}"
+    }
+}
+
+==================================================
+FILE: .github/workflows/build.yml
+==================================================
+name: Build APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoSkip-APK
+          path: app/build/outputs/apk/debug/*.apk
+
